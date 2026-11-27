@@ -59,7 +59,7 @@ function init_gear_sets()
         left_ear={name="アスプロピアス",priority=11},
         left_ring={name="ゼラチナスリング+1",priority=12},
         right_ring={name="月明の指輪",priority=13},
-        back={"月明の羽衣",priority=15},
+        back={ name="月明の羽衣",priority=15},
     }
 
     --HP低下装備（自己ケアル用）
@@ -292,7 +292,6 @@ function init_gear_sets()
 --        right_ring={name="月明の指輪",priority=14},
     }
     sets.precast.FC.value = 69
-	sets.precast.FC.Cure = sets.midcast.Cure
 
 	-- WSダメージ
 	sets.precast.WS.Damage = {

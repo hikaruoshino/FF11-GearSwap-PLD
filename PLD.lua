@@ -1,5 +1,5 @@
 ------------------------------------------------------------------------------------
--- 【ナイト用: ケアル・全魔法の FC → SIRD → 着弾装備の3段階着替え、敵の魔法・TP技への自動着替え】 PLD.lua (v6.7.3)
+-- 【ナイト用: ケアル・全魔法の FC → SIRD → 着弾装備の3段階着替え、敵の魔法・TP技への自動着替え】 PLD.lua (v6.7.4)
 -- 
 -- 【着替えシーケンス】
 -- 1. Precast (詠唱開始時)  : sets.precast.FC (FC は上限 80% として計算)
@@ -27,6 +27,32 @@ end
 -- 実測 (2026-10-12、自分にケアルIV): 0.08 秒 = 2/6 成功 / 0.20 秒 = 7/10 / 0.30 秒 = 10/10 / 0.40 秒 = 5/5
 local cure_adjust = 0.30
 
+-- 着弾の装備への遅れた着替えの予約。予約ごとに番号を付け、「gs c pldmidswap 番号」で自分に戻す。
+-- 実行のときに番号が今の予約と同じときだけ着替える。詠唱の中断・行動の終了・次の行動の開始で予約を消すので、
+-- 前の魔法の予約が新しい行動の装備に割り込まない。
+-- 番号には読み込みごとの印を入れるので、gs reload やジョブの変更のあとに届いた前の予約は一致しない
+local midswap_load_id = ('%x%s'):format(math.floor(os.clock() * 1000), tostring({}):match('(%x+)$') or '0')
+local midswap_seq = 0
+local midswap_pending = nil       -- {token = 番号, set = 着替えるセット, spell = 詠唱の名前}
+
+local function schedule_midswap(wait_sec, set, spell_name)
+    midswap_seq = midswap_seq + 1
+    local token = midswap_load_id .. '_' .. midswap_seq
+    midswap_pending = {token = token, set = set, spell = spell_name}
+    send_command('wait ' .. wait_sec .. '; gs c pldmidswap ' .. token)
+end
+
+local function cancel_midswap()
+    midswap_pending = nil
+end
+
+local function run_midswap(token)
+    local pending = midswap_pending
+    if not pending or token == nil or pending.token ~= token then return end
+    midswap_pending = nil
+    if pending.set then equip(pending.set) end
+end
+
 function job_setup()
     -- user-globals.lua の Interruption を PLD 専用版に差し替え
     -- (user-globals.lua はこのファイルの後に読み込まれ同名関数を上書きするため、job_setup で差し替える)
@@ -48,14 +74,12 @@ function job_setup()
     state.MagicalCut    = M(true, 'MagicalCut')
 end
 
-function user_unload()
-    -- キーバインド非使用のため記述なし
-end
-
 ------------------------------------------------------------------------------------
 -- ★【Precast】全魔法共通で FC装備 (sets.precast.FC) を最速着用して詠唱開始
 ------------------------------------------------------------------------------------
 function job_precast(spell, action, spellMap, eventArgs)
+    -- 次の行動を始めた。前の魔法の着弾の装備への予約は使わない
+    cancel_midswap()
     if string.find(spell.type, 'Magic') then
         -- ケアル含むすべての魔法でまず FC 装備を確実に着用！
         if sets.precast and sets.precast.FC then
@@ -117,21 +141,24 @@ function pld_interruption(spell, action, spellMap, eventArgs)
     end
 
     -- 4) 【最終ステップ】逆算された cast_time 秒後に各魔法の着弾装備 (sets.midcast.Cure等) へ切り替え
-    local sjis_name = windower.to_shift_jis(spell.name)
-
-    if spell.english:find('Cure') or spell.name:contains('ケアル') or (spellMap and spellMap == 'Cure') then
-        send_command('wait '..cast_time..'; gs equip sets.midcast.Cure')
-    elseif sets.midcast and sets.midcast[spell.name] then
-        send_command('wait '..cast_time.."; gs equip sets.midcast['"..sjis_name.."']")
-    elseif spellMap and sets.midcast and sets.midcast[spellMap] then
-        send_command('wait '..cast_time..'; gs equip sets.midcast.'..spellMap)
-    elseif spell.english and sets.midcast and sets.midcast[spell.english] then
-        send_command('wait '..cast_time.."; gs equip sets.midcast['"..spell.english.."']")
-    elseif spell.skill and sets.midcast and sets.midcast[spell.skill] then
-        local sjis_skill = windower.to_shift_jis(spell.skill)
-        send_command('wait '..cast_time.."; gs equip sets.midcast['"..sjis_skill.."']")
-    elseif spell.type and sets.midcast and sets.midcast[spell.type] then
-        send_command('wait '..cast_time..'; gs equip sets.midcast.'..spell.type) 
+    --    探す順はこれまでと同じ (ケアル → 名前 → スペルマップ → 英名 → スキル → 種類)。番号つきで予約する
+    local midcast = sets.midcast
+    local midcast_set
+    if (spell.english and spell.english:find('Cure')) or (spell.name and spell.name:contains('ケアル')) or (spellMap and spellMap == 'Cure') then
+        midcast_set = midcast and midcast.Cure
+    elseif midcast and spell.name and midcast[spell.name] then
+        midcast_set = midcast[spell.name]
+    elseif spellMap and midcast and midcast[spellMap] then
+        midcast_set = midcast[spellMap]
+    elseif spell.english and midcast and midcast[spell.english] then
+        midcast_set = midcast[spell.english]
+    elseif spell.skill and midcast and midcast[spell.skill] then
+        midcast_set = midcast[spell.skill]
+    elseif spell.type and midcast and midcast[spell.type] then
+        midcast_set = midcast[spell.type]
+    end
+    if midcast_set then
+        schedule_midswap(cast_time, midcast_set, spell.name)
     end
 end
 
@@ -238,7 +265,8 @@ local function current_auto_kind()
     local intercept = magical_cut_enabled()
     if found.StatusResist and intercept then return 'StatusResist' end
     if found.Magical and intercept then return 'Magical' end
-    if found.Phalanx then return 'Phalanx' end
+    -- 被ファランクスは、着替える時点で Increased がオンのときだけ (予約のあとにオフにしたときも着ない)
+    if found.Phalanx and (not state.Increased or state.Increased.value) then return 'Phalanx' end
     return nil
 end
 
@@ -255,14 +283,36 @@ local function update_auto_set()
     end
 end
 
+-- 期限のタイマーの世代。アンロード・ゾーン変更・ログアウトで進め、それより前に予約したタイマーでは着替えない
+local auto_generation = 0
+
 local function add_pending(caster_id, kind, spell, hold_sec)
     local hold = hold_sec
         or (spell and spell.cast_time) and (spell.cast_time * CAST_HOLD_RATE + CAST_MARGIN_SEC) or DEFAULT_HOLD_SEC
     pending_casts[caster_id] = {kind = kind, until_time = os.clock() + hold}
     update_auto_set()
-    -- 着弾も中断も届かなかったときのため、期限が来たらもう一度確かめる
-    coroutine.schedule(update_auto_set, hold + 0.1)
+    -- 着弾も中断も届かなかったときのため、期限が来たらもう一度確かめる (予約したときと同じ世代のときだけ)
+    local generation = auto_generation
+    coroutine.schedule(function()
+        if generation == auto_generation then update_auto_set() end
+    end, hold + 0.1)
 end
+
+-- 迎撃・被ファランクスの着弾待ち、女神降臨の章の記録、自分の着弾の装備への予約を消し、期限のタイマーを無効にする
+local function reset_auto_state()
+    auto_generation = auto_generation + 1
+    for caster_id in pairs(pending_casts) do pending_casts[caster_id] = nil end
+    for actor_id in pairs(accession_until) do accession_until[actor_id] = nil end
+    cancel_midswap()
+end
+
+function user_unload()
+    -- キーバインド非使用。予約と着弾待ちを消す
+    reset_auto_state()
+end
+
+windower.register_event('zone change', reset_auto_state)
+windower.register_event('logout', reset_auto_state)
 
 local function remove_pending(caster_id)
     if pending_casts[caster_id] then
@@ -304,9 +354,8 @@ end
 local ACTION_CATEGORIES = {[4] = true, [6] = true, [7] = true, [8] = true, [11] = true}
 
 windower.raw_register_event('action', function(act)
-    if not act then return end
+    if not act or not ACTION_CATEGORIES[act.category] then return end
     take_over_phalanx_set()
-    if not ACTION_CATEGORIES[act.category] then return end
     local player = windower.ffxi.get_player()
     if not player or act.actor_id == player.id then return end   -- 自分の詠唱は3段階着替えが受け持つ
 
@@ -392,6 +441,10 @@ end)
 
 -- 自分の行動が終わったら (Mote の後処理の最後)、着弾待ちの敵の魔法・ファランクスがあればその装備に着替える
 function job_post_aftercast(spell, action, spellMap, eventArgs)
+    -- 詠唱の完了・中断で、その詠唱の着弾の装備への予約を消す (ほかの行動の後処理では消さない)
+    if midswap_pending and (midswap_pending.spell == nil or (spell and midswap_pending.spell == spell.name)) then
+        cancel_midswap()
+    end
     local kind = current_auto_kind()
     if kind then
         equip(auto_set_table(kind))
@@ -406,6 +459,11 @@ end
 ------------------------------------------------------------------------------------
 -- user-globals.lua の job_self_command の最後から呼ばれる (job_self_command は上書きされるため使わない)
 function custom_self_command(cmdParams, eventArgs)
+    if cmdParams[1] == 'pldmidswap' then           -- 着弾の装備への遅れた着替え (番号が今の予約と同じときだけ)
+        run_midswap(cmdParams[2])
+        eventArgs.handled = true
+        return
+    end
     if cmdParams[1] and cmdParams[1]:lower() == 'cureadjust' then
         if cmdParams[2] then
             local val = tonumber(cmdParams[2])
@@ -424,6 +482,9 @@ end
 -- Mote / user-globals 連携カスタマイズ処理
 ------------------------------------------------------------------------------------
 function job_customize_idle_set(idleSet)
+    if state.IdleMode and state.IdleMode.value == 'kurosu' then
+        return idleSet
+    end
     if state.SubWeapons.value == "ドゥバン" then
         idleSet = idleSet
     else
@@ -433,10 +494,12 @@ function job_customize_idle_set(idleSet)
 end
 
 function job_customize_melee_set(meleeSet)
-    if state.SubWeapons.value == "ドゥバン" then
-        meleeSet = set_combine(meleeSet,sets.engaged)
-    else
-        meleeSet = set_combine(meleeSet,sets.engaged.Magical)
+    if not (state.OffenseMode and state.OffenseMode.value == 'kurosu') then
+        if state.SubWeapons.value == "ドゥバン" then
+            meleeSet = set_combine(meleeSet,sets.engaged)
+        else
+            meleeSet = set_combine(meleeSet,sets.engaged.Magical)
+        end
     end
     
     if state.KnockBack.value then
@@ -457,6 +520,13 @@ function job_state_change(stateField, newValue, oldValue)
                 .. (magical_cut_enabled() and 'する' or 'しない (kurosu モードまたは MagicalCut オフ)'))
             update_auto_set()
         end
+    elseif type(stateField) == 'string' and stateField:lower() == 'increased' and not newValue then
+        -- 被ファランクスの自動着替えをオフにした: 受けファランクスの着弾待ちを消す (敵の魔法の迎撃の着弾待ちは残す)。
+        -- 着替えている最中なら、残りの着弾待ちに合わせ直す (無ければ普段の装備に戻す)
+        for caster_id, cast in pairs(pending_casts) do
+            if cast.kind == 'Phalanx' then pending_casts[caster_id] = nil end
+        end
+        update_auto_set()
     end
     if user_state_change then
         user_state_change(stateField, newValue, oldValue)
